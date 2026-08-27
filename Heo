@@ -1,0 +1,738 @@
+import asyncio
+import aiohttp
+import random
+import os
+import sys
+import signal
+import json
+import time
+import logging
+import base64
+import unicodedata
+import re
+import subprocess
+import tempfile
+import shutil
+import struct
+import math
+
+# Kiểm tra ffmpeg
+FFMPEG_AVAILABLE = shutil.which('ffmpeg') is not None
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
+log = logging.getLogger(__name__)
+
+USER_AGENTS = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/114.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/113.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.5 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (Android 13; Mobile; rv:109.0) Gecko/114.0 Firefox/114.0",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36 Edg/116.0.1938.62"
+]
+
+def build_super_properties():
+    ua = random.choice(USER_AGENTS)
+    if "Windows" in ua:
+        os_name = "Windows"
+        os_version = "10"
+    elif "Macintosh" in ua:
+        os_name = "Mac OS X"
+        os_version = "10_15_7"
+    elif "Linux" in ua and "Android" not in ua:
+        os_name = "Linux"
+        os_version = ""
+    elif "iPhone" in ua:
+        os_name = "iOS"
+        os_version = "16.5"
+    else:
+        os_name = "Android"
+        os_version = "13"
+    browser = "Chrome" if "Chrome" in ua else "Firefox"
+    browser_version = random.choice(["114.0.5735.199", "115.0.5790.171", "116.0.5845.188"])
+    sp = {
+        "os": os_name,
+        "browser": browser,
+        "device": "",
+        "system_locale": random.choice(["en-US", "vi-VN"]),
+        "browser_user_agent": ua,
+        "browser_version": browser_version,
+        "os_version": os_version,
+        "referrer": "",
+        "referring_domain": "",
+        "referrer_current": "",
+        "referring_domain_current": "",
+        "release_channel": "stable",
+        "client_build_number": random.randint(200000, 300000)
+    }
+    return base64.b64encode(json.dumps(sp).encode()).decode()
+
+def sanitize_content(text, max_len=2000):
+    text = unicodedata.normalize('NFC', text)
+    text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
+    text = re.sub(r'[\ud800-\udfff]', '', text)
+    if not text.strip():
+        text = " "
+    if len(text) > max_len:
+        text = text[:max_len-3] + '...'
+    return text
+
+def read_tokens(path):
+    if not os.path.exists(path):
+        log.error(f"File '{path}' không tồn tại!")
+        sys.exit(1)
+    with open(path, "r") as f:
+        tokens = [line.strip() for line in f if line.strip()]
+    if not tokens:
+        log.error("File không có token nào!")
+        sys.exit(1)
+    return tokens
+
+def read_messages(path):
+    if not os.path.exists(path):
+        log.error(f"File tin nhắn '{path}' không tồn tại!")
+        sys.exit(1)
+    with open(path, "r", encoding="utf-8") as f:
+        lines = [line.strip() for line in f if line.strip()]
+    if not lines:
+        log.error("File tin nhắn rỗng!")
+        sys.exit(1)
+    return lines
+
+async def send_message(token, channel_id, content):
+    content = sanitize_content(content)
+    async with aiohttp.ClientSession() as sess:
+        super_props = build_super_properties()
+        headers = {
+            "Authorization": token,
+            "User-Agent": random.choice(USER_AGENTS),
+            "Content-Type": "application/json",
+            "X-Super-Properties": super_props,
+            "Origin": "https://discord.com",
+            "Referer": "https://discord.com/channels/@me",
+            "X-Discord-Locale": random.choice(["en-US", "vi"]),
+            "X-Discord-Timezone": "Asia/Ho_Chi_Minh",
+            "Accept": "*/*",
+            "Accept-Language": "en-US,en;q=0.9"
+        }
+        typing_url = f"https://discord.com/api/v9/channels/{channel_id}/typing"
+        try:
+            await sess.post(typing_url, headers=headers)
+        except:
+            pass
+
+        await asyncio.sleep(random.uniform(0.3, 1.5))
+
+        msg_url = f"https://discord.com/api/v9/channels/{channel_id}/messages"
+        payload = {"content": content, "tts": False}
+        try:
+            async with sess.post(msg_url, headers=headers, json=payload) as resp:
+                if resp.status == 200:
+                    return True, 0
+                elif resp.status == 429:
+                    try:
+                        wait = float(resp.headers.get("Retry-After", "1"))
+                    except:
+                        wait = 1.0
+                    if wait > 1000000000:
+                        wait = wait - time.time()
+                    return False, max(wait, 0.5)
+                elif resp.status in (401, 403):
+                    log.error(f"Token vô hiệu: {token[:10]}...")
+                    return False, -1
+                else:
+                    try:
+                        text = await resp.text()
+                        log.warning(f"HTTP {resp.status}: {text[:150]}")
+                    except Exception as read_err:
+                        log.warning(f"HTTP {resp.status}: [không đọc được body: {read_err}]")
+                    return False, 0
+        except Exception as e:
+            log.error(f"Lỗi gửi: {str(e)}")
+            return False, 0
+
+async def text_worker(token, channel_id, target_id, lines, delay_range, mode, stop_event):
+    idx = 0
+    total = len(lines)
+    while not stop_event.is_set():
+        msg = lines[idx % total]
+        if mode == 1:
+            if f"<@{target_id}>" not in msg:
+                content = f"<@{target_id}> {msg}"
+            else:
+                content = msg
+        else:
+            content = msg
+
+        success, wait = await send_message(token, channel_id, content)
+        if success:
+            if delay_range[0] == delay_range[1]:
+                base = delay_range[0]
+            else:
+                base = random.uniform(delay_range[0], delay_range[1])
+            jitter = base * random.uniform(-0.2, 0.2)
+            final_delay = max(0, base + jitter)
+            cycle = idx // total + 1
+            log.info(f"[{token[:8]}] [Vòng {cycle} - {idx%total+1}/{total}] OK: {content[:40]}... (delay {final_delay:.1f}s)")
+            idx += 1
+            await asyncio.sleep(final_delay)
+        elif wait == -1:
+            break
+        elif wait > 0:
+            log.warning(f"[{token[:8]}] Rate limit, chờ {wait:.1f}s")
+            await asyncio.sleep(wait)
+        else:
+            await asyncio.sleep(1)
+
+# ===== VOICE WORKER =====
+class VoiceWorker:
+    def __init__(self, token, guild_id, channel_id, mute=True, deaf=True):
+        self.token = token
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.mute = mute
+        self.deaf = deaf
+        self.ws = None
+        self.session = None
+        self.heartbeat_interval = 45
+        self.stop_event = asyncio.Event()
+
+    async def run(self):
+        while not self.stop_event.is_set():
+            try:
+                await self._connect()
+                log.info(f"[VOICE] {self.token[:8]} đã vào kênh {self.channel_id}")
+                while not self.stop_event.is_set():
+                    try:
+                        msg = await asyncio.wait_for(self.ws.receive(), timeout=self.heartbeat_interval + 10)
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            data = json.loads(msg.data)
+                            op = data.get('op')
+                            if op == 11:
+                                pass
+                            elif op == 7:
+                                log.warning(f"[{self.token[:8]}] Server yêu cầu reconnect")
+                                break
+                    except asyncio.TimeoutError:
+                        log.warning(f"[{self.token[:8]}] Timeout, kiểm tra heartbeat")
+                        break
+                    except Exception as e:
+                        log.error(f"[{self.token[:8]}] Lỗi WebSocket: {str(e)}")
+                        break
+            except Exception as e:
+                log.error(f"[{self.token[:8]}] Lỗi kết nối voice: {str(e)}")
+                await asyncio.sleep(5)
+            finally:
+                if self.ws and not self.ws.closed:
+                    await self.ws.close()
+                if self.session and not self.session.closed:
+                    await self.session.close()
+                if not self.stop_event.is_set():
+                    log.info(f"[{self.token[:8]}] Thử kết nối lại sau 5s...")
+                    await asyncio.sleep(5)
+
+    async def _connect(self):
+        headers = {
+            "Authorization": self.token,
+            "User-Agent": random.choice(USER_AGENTS),
+            "X-Super-Properties": build_super_properties()
+        }
+        async with aiohttp.ClientSession() as sess:
+            async with sess.get("https://discord.com/api/v9/gateway/bot", headers=headers) as resp:
+                if resp.status != 200:
+                    raise Exception(f"Gateway lỗi {resp.status}")
+                data = await resp.json()
+                gateway_url = data['url'] + "/?v=9&encoding=json"
+        self.session = aiohttp.ClientSession()
+        self.ws = await self.session.ws_connect(gateway_url)
+        hello = await self.ws.receive_json()
+        self.heartbeat_interval = hello['d']['heartbeat_interval'] / 1000
+        identify_payload = {
+            "op": 2,
+            "d": {
+                "token": self.token,
+                "properties": {
+                    "os": random.choice(["Windows", "macOS", "Linux"]),
+                    "browser": random.choice(["Chrome", "Firefox", "Edge"]),
+                    "device": ""
+                },
+                "presence": {
+                    "status": "online",
+                    "since": None,
+                    "activities": [],
+                    "afk": False
+                },
+                "intents": (1 << 7)
+            }
+        }
+        await self.ws.send_json(identify_payload)
+        while True:
+            msg = await self.ws.receive_json()
+            if msg['op'] == 0 and msg['t'] == 'READY':
+                self.session_id = msg['d']['session_id']
+                break
+        await self.ws.send_json({
+            "op": 4,
+            "d": {
+                "guild_id": self.guild_id,
+                "channel_id": self.channel_id,
+                "self_mute": self.mute,
+                "self_deaf": self.deaf
+            }
+        })
+        asyncio.create_task(self._heartbeat())
+
+    async def _heartbeat(self):
+        while not self.stop_event.is_set():
+            await asyncio.sleep(self.heartbeat_interval)
+            try:
+                await self.ws.send_json({"op": 1, "d": None})
+            except Exception:
+                break
+
+# ===== CHỨC NĂNG XẢ NHẠC NÂNG CẤP =====
+class MusicPlayer:
+    def __init__(self, token, channel_id):
+        self.token = token
+        self.channel_id = channel_id
+        self.ws = None
+        self.session = None
+        self.udp_socket = None
+        self.ssrc = random.randint(1000, 999999)
+        self.sequence = 0
+        self.timestamp = 0
+        self.is_playing = False
+        self.audio_data = None
+        self.ffmpeg_process = None
+        self.pcm_data = None
+        self.chunk_size = 960
+        self.sample_rate = 48000
+        self.channels = 2
+        self.stop_event = asyncio.Event()
+        self.volume = 1.0  # 1.0 = 100%
+
+    def set_volume(self, volume_percent):
+        """Set volume từ 0-1000%"""
+        self.volume = max(0, min(1000, volume_percent)) / 100.0
+
+    def adjust_volume(self, pcm_data):
+        """Điều chỉnh volume của PCM data"""
+        if self.volume == 1.0:
+            return pcm_data
+        
+        samples = list(struct.unpack('<' + 'h' * (len(pcm_data) // 2), pcm_data))
+        adjusted = [int(s * self.volume) for s in samples]
+        adjusted = [max(-32768, min(32767, s)) for s in adjusted]
+        return struct.pack('<' + 'h' * len(adjusted), *adjusted)
+
+    async def load_audio_mp3(self, mp3_file):
+        """Load và decode MP3 thành PCM với volume adjustment"""
+        if not FFMPEG_AVAILABLE:
+            log.error("Cần FFmpeg để xử lý MP3")
+            return False
+        
+        if not os.path.exists(mp3_file):
+            log.error(f"File MP3 không tồn tại: {mp3_file}")
+            return False
+        
+        try:
+            temp_pcm = tempfile.NamedTemporaryFile(delete=False, suffix='.pcm')
+            temp_pcm.close()
+            
+            cmd = [
+                'ffmpeg', '-y', '-i', mp3_file,
+                '-f', 's16le', '-ar', str(self.sample_rate),
+                '-ac', str(self.channels), temp_pcm.name
+            ]
+            
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, stderr = await process.communicate()
+            
+            if process.returncode != 0:
+                log.error(f"FFmpeg lỗi: {stderr.decode()[:200]}")
+                os.unlink(temp_pcm.name)
+                return False
+            
+            with open(temp_pcm.name, 'rb') as f:
+                raw_pcm = f.read()
+            
+            os.unlink(temp_pcm.name)
+            
+            if self.volume != 1.0:
+                self.pcm_data = self.adjust_volume(raw_pcm)
+                log.info(f"Đã điều chỉnh volume lên {self.volume*100:.0f}%")
+            else:
+                self.pcm_data = raw_pcm
+            
+            log.info(f"Đã load MP3: {len(self.pcm_data)} bytes PCM")
+            return True
+            
+        except Exception as e:
+            log.error(f"Lỗi load MP3: {e}")
+            return False
+
+    async def load_audio_url(self, url):
+        """Tải audio từ URL và chuyển sang PCM"""
+        if not FFMPEG_AVAILABLE:
+            log.error("Cần FFmpeg để xử lý audio")
+            return False
+        
+        try:
+            temp_pcm = tempfile.NamedTemporaryFile(delete=False, suffix='.pcm')
+            temp_pcm.close()
+            
+            cmd = [
+                'ffmpeg', '-y', '-i', url,
+                '-f', 's16le', '-ar', str(self.sample_rate),
+                '-ac', str(self.channels), temp_pcm.name
+            ]
+            
+            process = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, stderr = await process.communicate()
+            
+            if process.returncode != 0:
+                log.error(f"FFmpeg lỗi: {stderr.decode()[:200]}")
+                os.unlink(temp_pcm.name)
+                return False
+            
+            with open(temp_pcm.name, 'rb') as f:
+                raw_pcm = f.read()
+            
+            os.unlink(temp_pcm.name)
+            
+            if self.volume != 1.0:
+                self.pcm_data = self.adjust_volume(raw_pcm)
+                log.info(f"Đã điều chỉnh volume lên {self.volume*100:.0f}%")
+            else:
+                self.pcm_data = raw_pcm
+            
+            log.info(f"Đã load audio từ URL: {len(self.pcm_data)} bytes PCM")
+            return True
+            
+        except Exception as e:
+            log.error(f"Lỗi load URL: {e}")
+            return False
+
+    async def _connect_voice(self):
+        headers = {
+            "Authorization": self.token,
+            "User-Agent": random.choice(USER_AGENTS),
+            "X-Super-Properties": build_super_properties()
+        }
+        
+        async with aiohttp.ClientSession() as sess:
+            async with sess.get("https://discord.com/api/v9/gateway/bot", headers=headers) as resp:
+                if resp.status != 200:
+                    raise Exception(f"Gateway lỗi {resp.status}")
+                data = await resp.json()
+                gateway_url = data['url'] + "/?v=9&encoding=json"
+        
+        self.session = aiohttp.ClientSession()
+        self.ws = await self.session.ws_connect(gateway_url)
+        
+        hello = await self.ws.receive_json()
+        
+        identify_payload = {
+            "op": 2,
+            "d": {
+                "token": self.token,
+                "properties": {
+                    "os": random.choice(["Windows", "macOS", "Linux"]),
+                    "browser": random.choice(["Chrome", "Firefox", "Edge"]),
+                    "device": ""
+                },
+                "presence": {"status": "online", "since": None, "activities": [], "afk": False},
+                "intents": (1 << 7)
+            }
+        }
+        await self.ws.send_json(identify_payload)
+        
+        while True:
+            msg = await self.ws.receive_json()
+            if msg['op'] == 0 and msg['t'] == 'READY':
+                self.session_id = msg['d']['session_id']
+                break
+        
+        await self.ws.send_json({
+            "op": 4,
+            "d": {
+                "guild_id": None,
+                "channel_id": self.channel_id,
+                "self_mute": False,
+                "self_deaf": False
+            }
+        })
+
+    async def play_music(self, audio_source):
+        if os.path.exists(audio_source):
+            if audio_source.lower().endswith(('.mp3', '.wav', '.flac', '.ogg', '.m4a')):
+                success = await self.load_audio_mp3(audio_source)
+            else:
+                success = await self.load_audio_url(audio_source)
+        else:
+            success = await self.load_audio_url(audio_source)
+        
+        if not success or not self.pcm_data:
+            log.error("Không thể load audio")
+            return False
+        
+        await self._connect_voice()
+        
+        self.is_playing = True
+        chunk_size = 1920 * 2 * 2
+        
+        log.info(f"Bắt đầu phát nhạc trong kênh {self.channel_id} với volume {self.volume*100:.0f}%")
+        
+        offset = 0
+        frame_count = 0
+        
+        while self.is_playing and offset < len(self.pcm_data):
+            if self.stop_event.is_set():
+                break
+            
+            chunk = self.pcm_data[offset:offset + chunk_size]
+            offset += len(chunk)
+            
+            await self._send_audio_chunk(chunk)
+            
+            frame_count += 1
+            if frame_count % 100 == 0:
+                progress = (offset / len(self.pcm_data)) * 100
+                log.info(f"[{self.token[:8]}] Đã phát: {progress:.1f}%")
+            
+            await asyncio.sleep(0.04)
+        
+        log.info(f"[{self.token[:8]}] Đã phát xong nhạc")
+        return True
+
+    async def _send_audio_chunk(self, chunk):
+        try:
+            packet = bytearray()
+            packet.append(0x80)
+            packet.append(0x78)
+            packet.extend(self.sequence.to_bytes(2, 'big'))
+            packet.extend(self.timestamp.to_bytes(4, 'big'))
+            packet.extend(self.ssrc.to_bytes(4, 'big'))
+            packet.extend(chunk[:1000])
+            
+            self.sequence += 1
+            self.timestamp += 960
+            
+            await self.ws.send_bytes(bytes(packet))
+            
+        except Exception as e:
+            log.error(f"[{self.token[:8]}] Lỗi gửi audio: {e}")
+
+    async def stop(self):
+        self.is_playing = False
+        self.stop_event.set()
+        if self.ws:
+            await self.ws.close()
+        if self.session:
+            await self.session.close()
+
+class MusicPlayerWorker:
+    def __init__(self, token, channel_id, audio_file, volume_percent=100):
+        self.token = token
+        self.channel_id = channel_id
+        self.audio_file = audio_file
+        self.volume_percent = volume_percent
+        self.player = MusicPlayer(token, channel_id)
+        self.player.set_volume(volume_percent)
+        
+    async def run(self):
+        try:
+            await self.player.play_music(self.audio_file)
+        except Exception as e:
+            log.error(f"[{self.token[:8]}] Lỗi phát nhạc: {e}")
+        finally:
+            await self.player.stop()
+
+# ===== BANNER HEO & TIKTOK t_t22491 =====
+def show_banner():
+    banner = """
+    ╔══════════════════════════════════════════════════════╗
+    ║                                                      ║
+    ║        ██╗  ██╗███████╗ ██████╗                      ║
+    ║        ██║  ██║██╔════╝██╔═══██╗                     ║
+    ║        ███████║█████╗  ██║   ██║                     ║
+    ║        ██╔══██║██╔══╝  ██║   ██║                     ║
+    ║        ██║  ██║███████╗╚██████╔╝                     ║
+    ║        ╚═╝  ╚═╝╚══════╝ ╚═════╝                      ║
+    ║                                                      ║
+    ║           TOOL DISCORD VIP - HEO                     ║
+    ║           TikTok ID: t_t22491                        ║
+    ║                                                      ║
+    ╚══════════════════════════════════════════════════════╝
+    """
+    print(banner)
+
+# ===== HÀM CHÍNH =====
+def main_menu():
+    show_banner()
+    print("\n" + "="*50)
+    print("   TOOL DISCORD VIP 4 CHỨC NĂNG - HEO (t_t22491)")
+    print("="*50)
+    print("1. Treo tag mấy thằng lồn ngu")
+    print("2. Treo ngôn bất tử")
+    print("3. Treo room vô hạn")
+    print("4. Xả nhạc trên room voice (Hỗ trợ MP3, Volume 0-1000%)")
+    print("="*50)
+    chon = input("Chọn (1/2/3/4): ").strip()
+    if chon not in ('1','2','3','4'):
+        log.error("Chọn sai.")
+        sys.exit(1)
+    return int(chon)
+
+async def main():
+    mode = main_menu()
+    
+    if mode in (1, 2):
+        token_file = input("File token: ").strip()
+        channel_id = input("ID kênh: ").strip()
+        msg_file = input("File nội dung: ").strip()
+        target_id = None
+        if mode == 1:
+            target_id = input("ID target: ").strip()
+        dchoice = input("Delay (1: cố định, 2: ngẫu nhiên): ").strip()
+        if dchoice == '1':
+            d = float(input("Delay giây: "))
+            delay_range = (d, d)
+        else:
+            low = float(input("Min delay: "))
+            high = float(input("Max delay: "))
+            delay_range = (low, high)
+
+        tokens = read_tokens(token_file)
+        lines = read_messages(msg_file)
+        log.info(f"Bắt đầu với {len(tokens)} token, {len(lines)} dòng tin nhắn")
+        stop_event = asyncio.Event()
+        tasks = [text_worker(tok, channel_id, target_id, lines, delay_range, mode, stop_event) for tok in tokens]
+        try:
+            await asyncio.gather(*tasks)
+        except KeyboardInterrupt:
+            stop_event.set()
+            log.info("Đã dừng.")
+    
+    elif mode == 3:
+        token_file = input("File token: ").strip()
+        guild_id = input("ID server: ").strip()
+        voice_id = input("ID kênh voice: ").strip()
+        mute = input("Tự mute? (y/n): ").lower() == 'y'
+        deaf = input("Tự deaf? (y/n): ").lower() == 'y'
+        tokens = read_tokens(token_file)
+        workers = [VoiceWorker(tok, guild_id, voice_id, mute, deaf) for tok in tokens]
+        tasks = [w.run() for w in workers]
+        log.info(f"{len(tokens)} tài khoản đang vào voice. Ctrl+C để dừng.")
+        try:
+            await asyncio.gather(*tasks)
+        except KeyboardInterrupt:
+            log.info("Đang dừng voice...")
+            for w in workers:
+                w.stop_event.set()
+            await asyncio.sleep(0.5)
+    
+    else:
+        if not FFMPEG_AVAILABLE:
+            log.error("="*50)
+            log.error("FFMPEG CHƯA ĐƯỢC CÀI ĐẶT!")
+            log.error("="*50)
+            log.info("Cách cài FFmpeg:")
+            log.info("  - Windows: Tải từ https://ffmpeg.org/download.html và thêm vào PATH")
+            log.info("  - Linux: sudo apt install ffmpeg")
+            log.info("  - macOS: brew install ffmpeg")
+            log.info("="*50)
+            return
+        
+        token_file = input("File token (hỗ trợ đa token): ").strip()
+        tokens = read_tokens(token_file)
+        
+        channel_id = input("ID kênh voice: ").strip()
+        
+        print("\n[Chọn nguồn nhạc]")
+        print("1. File MP3 local")
+        print("2. URL nhạc (YouTube, MP3 URL...)")
+        source_choice = input("Chọn (1/2): ").strip()
+        
+        audio_source = None
+        if source_choice == '1':
+            audio_source = input("Đường dẫn file MP3: ").strip()
+            if not os.path.exists(audio_source):
+                log.error("File không tồn tại!")
+                return
+            if not audio_source.lower().endswith('.mp3'):
+                log.warning("File không có đuôi .mp3, vẫn cố gắng phát...")
+        else:
+            audio_source = input("URL nhạc: ").strip()
+            if not audio_source.startswith(('http://', 'https://')):
+                log.error("URL không hợp lệ!")
+                return
+        
+        try:
+            vol = float(input("Volume (0-1000%, mặc định 100%): ").strip() or "100")
+            vol = max(0, min(1000, vol))
+        except:
+            vol = 100
+        log.info(f"Volume: {vol}%")
+        
+        try:
+            loops = int(input("Số lần phát (0 = vô hạn, mặc định 1): ").strip() or "1")
+        except:
+            loops = 1
+        
+        try:
+            token_delay = float(input("Delay giữa các token (giây, mặc định 2): ").strip() or "2")
+        except:
+            token_delay = 2
+        
+        log.info("="*50)
+        log.info(f"BẮT ĐẦU XẢ NHẠC VỚI {len(tokens)} TOKEN")
+        log.info(f"Nguồn: {audio_source}")
+        log.info(f"Volume: {vol}%")
+        log.info(f"Số lần phát: {'∞' if loops == 0 else loops}")
+        log.info("Nhấn Ctrl+C để dừng")
+        log.info("="*50)
+        
+        loop_count = 0
+        try:
+            while loops == 0 or loop_count < loops:
+                tasks = []
+                log.info(f"\n[Vòng {loop_count + 1}] Bắt đầu phát cho {len(tokens)} token...")
+                
+                for i, token in enumerate(tokens):
+                    worker = MusicPlayerWorker(token, channel_id, audio_source, vol)
+                    tasks.append(worker.run())
+                    log.info(f"  - Token {i+1}/{len(tokens)}: {token[:8]}... đang phát")
+                    await asyncio.sleep(token_delay)
+                
+                await asyncio.gather(*tasks, return_exceptions=True)
+                loop_count += 1
+                log.info(f"[Vòng {loop_count}] Đã phát xong!")
+                
+                if loops != 0 and loop_count < loops:
+                    wait_time = 3
+                    log.info(f"Chờ {wait_time}s trước vòng tiếp theo...")
+                    await asyncio.sleep(wait_time)
+                    
+        except KeyboardInterrupt:
+            log.info("\n" + "="*50)
+            log.info("ĐÃ DỪNG XẢ NHẠC")
+            log.info("="*50)
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        log.info("\nĐã thoát chương trình.")
+        sys.exit(0)
